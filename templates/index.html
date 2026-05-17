@@ -1,0 +1,565 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SafeGuard — Women Safety Detection Real-time AI Surveillance · YOLO Gender + Pose</title>
+<style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    :root {
+      --bg-0: #0a0f2c;
+      --bg-1: #1a1f4d;
+      --accent: #7c3aed;
+      --muted: #94a3b8;
+      --card-bg: rgba(255,255,255,0.04);
+      --card-border: rgba(255,255,255,0.08);
+    }
+
+    body {
+      font-family: 'Segoe UI', Roboto, system-ui, -apple-system;
+      background: linear-gradient(135deg, var(--bg-0), var(--bg-1));
+      color: #e6eef8;
+      min-height: 100vh;
+      -webkit-font-smoothing:antialiased;
+    }
+
+    /* ── Header ── */
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 18px 28px;
+      background: linear-gradient(90deg, rgba(255,255,255,0.02), rgba(0,0,0,0.02));
+      border-bottom: 1px solid rgba(255,255,255,0.03);
+      backdrop-filter: blur(8px);
+    }
+    header h1 { font-size: 1.15rem; color: #c084fc; letter-spacing: 0.6px; margin-bottom:4px }
+    header span { font-size: 0.78rem; color: var(--muted); display:block }
+
+    /* ── Ribbon / nav ── */
+    .ribbon { display:flex; gap:10px; align-items:center; }
+    .ribbon a {
+      color:#e6eef8; text-decoration:none; padding:8px 12px; border-radius:10px;
+      background: rgba(255,255,255,0.02); border: 1px solid rgba(255,255,255,0.02);
+      font-size:0.88rem;
+    }
+    .header-status { color: var(--muted); display:flex; align-items:center; gap:10px }
+
+    /* ── Layout ── */
+    .layout { display:flex; gap: 22px; padding: 20px 28px; align-items:flex-start }
+    .sidebar { width: 340px; flex: none }
+    .video-column { flex: 1 }
+
+    /* ── Card ── */
+    .card {
+      background: var(--card-bg);
+      border: 1px solid var(--card-border);
+      border-radius: 12px;
+      padding: 14px;
+      backdrop-filter: blur(6px);
+    }
+    .card-header { display:flex; align-items:center; justify-content:space-between; margin-bottom:10px }
+    .card-title { font-size:0.95rem; color: var(--muted); font-weight:600 }
+
+    /* ── Video feed ── */
+    .video-wrapper {
+      position: relative;
+      border-radius: 12px;
+      overflow: hidden;
+      background: #000;
+      height: 720px;
+      min-height: 520px;
+      box-shadow: 0 8px 20px rgba(0,0,0,0.4);
+    }
+    #videoFeed {
+      width: 100%;
+      height: 100%;
+      display: block;
+      object-fit: contain;
+      border-radius: 10px;
+      background: #000;
+    }
+    #no-feed {
+      position: absolute; inset: 0;
+      display: flex; align-items: center; justify-content: center;
+      flex-direction: column; gap: 8px; color: #64748b; font-size: 0.9rem;
+    }
+    #no-feed .icon { font-size: 2.5rem; }
+
+    /* ── Controls ── */
+    .btn-row { display: flex; gap: 10px; flex-wrap: wrap; }
+
+    button {
+      cursor: pointer; border: none; border-radius: 8px;
+      padding: 10px 18px; font-size: 0.85rem; font-weight: 600;
+      transition: opacity .2s, transform .1s;
+    }
+    button:active { transform: scale(0.97); }
+    button:disabled { opacity: 0.4; cursor: not-allowed; }
+
+    .btn-primary   { background: #7c3aed; color: #fff; }
+    .btn-secondary { background: rgba(255,255,255,0.1); color: #e2e8f0; border: 1px solid rgba(255,255,255,0.15); }
+    .btn-danger    { background: #dc2626; color: #fff; }
+    .btn-info      { background: #0891b2; color: #fff; }
+
+    label.file-btn {
+      cursor: pointer; border-radius: 8px; padding: 10px 18px;
+      font-size: 0.85rem; font-weight: 600;
+      background: rgba(255,255,255,0.1); color: #e2e8f0;
+      border: 1px solid rgba(255,255,255,0.15);
+      transition: opacity .2s;
+    }
+    label.file-btn:hover { opacity: .8; }
+    #file-input { display: none; }
+    #file-name  { font-size: 0.75rem; color: #94a3b8; margin-top: 4px; }
+
+    /* ── Stats ── */
+    .stats-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    .stat-box {
+      background: rgba(255,255,255,0.07);
+      border-radius: 10px; padding: 14px; text-align: center;
+    }
+    .stat-val { font-size: 1.8rem; font-weight: 800; }
+    .stat-lbl { font-size: 0.7rem; color: #94a3b8; margin-top: 2px; text-transform: uppercase; }
+    .male-color   { color: #f97316; }
+    .female-color { color: #c084fc; }
+    .fps-color    { color: #38bdf8; }
+    .alert-color  { color: #4ade80; }
+
+    /* ── Alert badge ── */
+    #alert-badge {
+      border-radius: 10px; padding: 12px 16px; text-align: center;
+      font-weight: 700; font-size: 0.95rem; letter-spacing: 0.5px;
+      transition: background .4s, color .4s;
+    }
+    .alert-inactive    { background: rgba(255,255,255,0.06); color: #64748b; }
+    .alert-monitoring  { background: rgba(99,179,237,0.18);  color: #63b3ed; }
+    .alert-green       { background: rgba(34,197,94,0.2);    color: #4ade80; }
+    .alert-yellow      { background: rgba(251,191,36,0.2);   color: #fbbf24; }
+    .alert-red         { background: rgba(239,68,68,0.2);    color: #f87171; animation: pulse-red 1s infinite; }
+
+    @keyframes pulse-red {
+      0%,100% { box-shadow: 0 0 0 0 rgba(239,68,68,0.4); }
+      50%      { box-shadow: 0 0 0 8px rgba(239,68,68,0); }
+    }
+
+    /* ── Legend ── */
+    .legend { display: flex; flex-direction: column; gap: 8px; }
+    .legend-item { display: flex; align-items: center; gap: 10px; font-size: 0.82rem; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; }
+
+
+    /* ── Controls & buttons ── */
+    .source-toggle { display:flex; gap:10px }
+    .toggle-btn {
+      padding:10px 14px; border-radius:10px; background: rgba(255,255,255,0.03);
+      color: #e6eef8; border: 1px solid rgba(255,255,255,0.03); cursor:pointer; font-weight:600
+    }
+    .toggle-btn.active { background: linear-gradient(90deg,var(--accent),#5b21b6); box-shadow:0 6px 14px rgba(124,58,237,0.16) }
+
+    .controls-body { display:flex; flex-direction:column; gap:12px }
+    .upload-zone { border-radius:8px; padding:10px; border:1px dashed rgba(255,255,255,0.04); background:rgba(255,255,255,0.01) }
+
+    button {
+      cursor: pointer; border: none; border-radius: 10px;
+      padding: 10px 16px; font-size: 0.92rem; font-weight: 700;
+      transition: opacity .15s, transform .08s;
+    }
+    .btn-primary   { background: linear-gradient(90deg,var(--accent),#5b21b6); color: #fff; }
+    .btn-secondary { background: rgba(255,255,255,0.03); color: #e6eef8; border: 1px solid rgba(255,255,255,0.04); }
+    .btn-danger    { background: #c24141; color: #fff; }
+
+    /* ── Screenshot toast ── */
+
+    /* ── Screenshot toast ── */
+    #toast {
+      position: fixed; bottom: 24px; right: 24px;
+      background: #1e293b; border: 1px solid rgba(255,255,255,0.1);
+      border-radius: 10px; padding: 12px 18px; font-size: 0.82rem;
+      color: #94a3b8; opacity: 0; pointer-events: none;
+      transition: opacity .3s;
+    }
+    #toast.show { opacity: 1; }
+    /* Additional tweaks: hide decorative camera icon, card rhythm, alert layout */
+    .video-placeholder svg { display: none; }
+    .video-placeholder p { margin-top: 0.45rem; color: var(--muted); font-size: 0.98rem }
+    .card { line-height: 1.6; }
+    .card > * + * { margin-top: 0.9rem; }
+    .alert-card { display:flex; gap:12px; align-items:center; padding:12px; }
+    .alert-icon { font-size: 1.15rem; color: var(--muted); width:28px; text-align:center }
+    .alert-title { font-weight:700; color:#fff }
+    .alert-desc  { color: var(--muted); font-size:0.95rem }
+
+    /* Hide the empty/broken image and its alt text until a real src is set */
+    #videoFeed[src=""], #videoFeed:not([src]) { display: none; }
+
+    /* Camera index input sizing and spacing */
+    #camIndex { width:56px; padding:6px 8px; margin-left:8px; border-radius:6px; background:transparent; border:1px solid rgba(255,255,255,0.06); color: #e6eef8 }
+    .webcam-controls label { display:inline-block; vertical-align:middle }
+
+    /* Tighter spacing in stats cells */
+    .stat-cell > * + * { margin-top: 0.35rem }
+  @media (max-width: 860px) {
+    .layout { grid-template-columns: 1fr; height: auto; }
+    .video-wrapper { height: 56vw; min-height: 260px; }
+    .sidebar { max-height: none; overflow-y: visible; }
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div style="display:flex;flex-direction:column;gap:4px;">
+    <h1>🛡️ SafeGuard — Women Safety Detection</h1>
+    <span>Real-time AI Surveillance · YOLO Gender + Pose</span>
+  </div>
+  <div style="display:flex;align-items:center;gap:14px">
+    <div class="header-status" style="display:flex;align-items:center;gap:8px">
+      <div class="status-dot" id="statusDot" style="width:8px;height:8px;border-radius:50%;background:#9fb3d2"></div>
+      <span id="statusText" style="color:#9fb3d2">Idle</span>
+    </div>
+    <div class="ribbon">
+    <a href="/">Home</a>
+    <a href="/streamlit" target="_blank">Dashboard</a>
+    <a href="/about">About Us</a>
+    </div>
+  </div>
+</header>
+
+<div class="layout">
+
+  <!-- ── Left: Sidebar (controls, stats, legend) ── -->
+  <div class="sidebar">
+
+    <!-- Alert -->
+    <div class="alert-card inactive" id="alertCard">
+      <span class="alert-icon" id="alertIcon">○</span>
+      <div class="alert-title" id="alertTitle">Inactive</div>
+      <div class="alert-desc"  id="alertDesc">Start detection to begin monitoring.</div>
+    </div>
+
+    <!-- Source select + controls -->
+    <div class="card controls-card">
+      <div class="card-header">
+        <span class="card-title">Source &amp; Controls</span>
+      </div>
+
+      <!-- Toggle -->
+      <div class="source-toggle">
+        <button class="toggle-btn active" id="btnWebcam" onclick="setMode('webcam')">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="3"/>
+            <path d="M12 2a10 10 0 1 0 10 10"/>
+          </svg>
+          Webcam
+        </button>
+        <button class="toggle-btn" id="btnUpload" onclick="setMode('upload')">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+            <polyline points="17 8 12 3 7 8"/>
+            <line x1="12" y1="3" x2="12" y2="15"/>
+          </svg>
+          Upload Video
+        </button>
+      </div>
+
+      <div class="controls-body">
+        <!-- Webcam index -->
+        <div class="webcam-controls" id="webcamControls">
+          <label>Camera index</label>
+          <input type="number" id="camIndex" value="0" min="0" max="9">
+        </div>
+
+        <!-- Upload zone -->
+        <div class="upload-zone" id="uploadZone"
+             onclick="document.getElementById('fileInput').click()"
+             ondragover="event.preventDefault(); this.classList.add('drag-over')"
+             ondragleave="this.classList.remove('drag-over')"
+             ondrop="handleDrop(event)">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+            <polyline points="17 8 12 3 7 8"/>
+            <line x1="12" y1="3" x2="12" y2="15"/>
+          </svg>
+          <p id="uploadLabel">Click or drag a video file here</p>
+          <input type="file" id="fileInput" accept="video/*" style="display:none" onchange="handleFile(this.files[0])">
+        </div>
+
+        <!-- Action buttons -->
+        <div class="btn-row">
+          <button class="btn btn-primary" id="btnStart" onclick="startDetection()">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+            Start
+          </button>
+          <button class="btn btn-danger" id="btnStop" onclick="stopDetection()" disabled>
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><rect x="3" y="3" width="18" height="18" rx="2"/></svg>
+            Stop
+          </button>
+          <button class="btn btn-secondary" onclick="takeScreenshot()" title="Screenshot">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="3" y="3" width="18" height="18" rx="2"/>
+              <circle cx="12" cy="12" r="4"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Detection Stats -->
+    <div class="card">
+      <div class="card-header">
+        <span class="card-title">Detection Stats</span>
+      </div>
+      <div class="stats-grid">
+        <div class="stat-cell">
+          <div class="stat-label">Male</div>
+          <div class="stat-value male" id="maleCount">0</div>
+        </div>
+        <div class="stat-cell">
+          <div class="stat-label">Female</div>
+          <div class="stat-value female" id="femaleCount">0</div>
+        </div>
+        <div class="stat-cell">
+          <div class="stat-label">Total</div>
+          <div class="stat-value total" id="totalCount">0</div>
+        </div>
+        <div class="stat-cell">
+          <div class="stat-label">FPS</div>
+          <div class="stat-value fps" id="fpsCount">0</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Legend -->
+    <div class="card">
+      <div class="card-header">
+        <span class="card-title">Alert Guide</span>
+      </div>
+      <div class="legend">
+        <div class="legend-item">
+          <div class="legend-dot" style="background:#16a34a"></div>
+          <span><b>Safe</b> — 3 or more women present</span>
+        </div>
+        <div class="legend-item">
+          <div class="legend-dot" style="background:#2563eb"></div>
+          <span><b>Monitoring</b> — Watching for threats</span>
+        </div>
+        <div class="legend-item">
+          <div class="legend-dot" style="background:#d97706"></div>
+          <span><b>Warning</b> — Defensive pose in zone</span>
+        </div>
+        <div class="legend-item">
+          <div class="legend-dot" style="background:#dc2626"></div>
+          <span><b>Danger</b> — Threat pose in safety zone</span>
+        </div>
+        <div class="legend-item" style="margin-top:2px">
+          <div class="legend-dot" style="background:#9333ea; border-radius:2px; width:13px; height:7px"></div>
+          <span>Purple box = Female</span>
+        </div>
+        <div class="legend-item">
+          <div class="legend-dot" style="background:#b45309; border-radius:2px; width:13px; height:7px"></div>
+          <span>Orange box = Male</span>
+        </div>
+      </div>
+    </div>
+
+  </div><!-- /sidebar -->
+
+  <!-- ── Right: Full-height video ── -->
+  <div class="video-column">
+    <div class="card video-card">
+      <div class="card-header">
+        <span class="card-title">Live Feed</span>
+        <span class="fps-badge" id="fpsBadge">— FPS</span>
+      </div>
+
+      <!-- Video fills the rest -->
+      <div class="video-wrapper">
+        <div class="video-placeholder" id="placeholder">
+          <svg width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="1">
+            <rect x="2" y="7" width="15" height="10" rx="1"/>
+            <polyline points="17 11 23 7 23 17 17 13"/>
+          </svg>
+          <p>Start detection to view feed</p>
+        </div>
+        <img id="videoFeed" src="" alt="Video Feed">
+      </div>
+    </div>
+  </div>
+
+</div><!-- /layout -->
+
+<!-- Toast -->
+<div class="toast" id="toast"></div>
+
+<script>
+  let mode         = 'webcam';
+  let selectedFile = null;
+  let statsInterval = null;
+  let running      = false;
+
+  const ALERT_CONFIG = {
+    inactive:   { icon:'○',  title:'Inactive',    desc:'Start detection to begin monitoring.',          cls:'inactive'   },
+    monitoring: { icon:'◉',  title:'Monitoring',  desc:'1–2 women detected. Watching safety zones.',   cls:'monitoring' },
+    green:      { icon:'✓',  title:'Safe',         desc:'Group of women detected. Area is safe.',       cls:'green'      },
+    yellow:     { icon:'⚠',  title:'Warning',      desc:'Defensive pose detected inside safety zone.',  cls:'yellow'     },
+    red:        { icon:'✦',  title:'Danger!',      desc:'Threat pose detected near a woman!',           cls:'red'        },
+  };
+
+  function setMode(m) {
+    mode = m;
+    document.getElementById('btnWebcam').classList.toggle('active', m === 'webcam');
+    document.getElementById('btnUpload').classList.toggle('active', m === 'upload');
+    document.getElementById('webcamControls').style.display = m === 'webcam' ? 'flex' : 'none';
+    document.getElementById('uploadZone').classList.toggle('active', m === 'upload');
+  }
+
+  function handleFile(file) {
+    if (!file) return;
+    selectedFile = file;
+    document.getElementById('uploadLabel').textContent = `✓  ${file.name}`;
+  }
+
+  function handleDrop(e) {
+    e.preventDefault();
+    document.getElementById('uploadZone').classList.remove('drag-over');
+    const file = e.dataTransfer.files[0];
+    if (file) {
+      document.getElementById('fileInput').files = e.dataTransfer.files;
+      handleFile(file);
+    }
+  }
+
+  async function startDetection() {
+    document.getElementById('btnStart').disabled = true;
+    showToast('Starting detection...');
+
+    try {
+      if (mode === 'webcam') {
+        const cam = document.getElementById('camIndex').value || 0;
+        const res = await fetch(`/start_webcam?cam_index=${cam}`, { method:'POST' });
+        if (!res.ok) { showToast('Failed to start webcam'); document.getElementById('btnStart').disabled = false; return; }
+      } else {
+        if (!selectedFile) { showToast('Please select a video file first'); document.getElementById('btnStart').disabled = false; return; }
+        const form = new FormData();
+        form.append('file', selectedFile);
+        const res = await fetch('/upload_video', { method:'POST', body:form });
+        if (!res.ok) { showToast('Failed to upload video'); document.getElementById('btnStart').disabled = false; return; }
+      }
+
+      await new Promise(r => setTimeout(r, 800));
+
+      running = true;
+      const feed = document.getElementById('videoFeed');
+      feed.src = '/video_feed?' + Date.now();
+      feed.style.display = 'block';
+      document.getElementById('placeholder').style.display = 'none';
+      document.getElementById('btnStop').disabled  = false;
+      document.getElementById('statusDot').classList.add('active');
+      document.getElementById('statusText').textContent = 'Running';
+      startStatsPolling();
+      showToast('Detection started ✓');
+
+    } catch(e) {
+      showToast('Error: ' + e.message);
+      document.getElementById('btnStart').disabled = false;
+    }
+  }
+
+  async function stopDetection() {
+    await fetch('/stop', { method:'POST' });
+    running = false;
+    document.getElementById('videoFeed').src = '';
+    document.getElementById('videoFeed').style.display = 'none';
+    document.getElementById('placeholder').style.display  = 'flex';
+    document.getElementById('btnStart').disabled = false;
+    document.getElementById('btnStop').disabled  = true;
+    document.getElementById('statusDot').classList.remove('active');
+    document.getElementById('statusText').textContent = 'Idle';
+    stopStatsPolling();
+    updateAlert('inactive');
+    showToast('Detection stopped');
+  }
+
+  async function takeScreenshot() {
+    const res  = await fetch('/screenshot', { method:'POST' });
+    const data = await res.json();
+    showToast(data.status === 'saved' ? `Saved: ${data.file}` : 'No frame available');
+  }
+
+  function startStatsPolling() {
+    if (statsInterval) clearInterval(statsInterval);
+    statsInterval = setInterval(async () => {
+      try {
+        const res  = await fetch('/stats');
+        const data = await res.json();
+        document.getElementById('maleCount').textContent   = data.male_count;
+        document.getElementById('femaleCount').textContent = data.female_count;
+        document.getElementById('totalCount').textContent  = data.male_count + data.female_count;
+        document.getElementById('fpsCount').textContent    = data.fps.toFixed(1);
+        document.getElementById('fpsBadge').textContent    = `${data.fps.toFixed(1)} FPS`;
+        updateAlert(data.alert);
+        if (!data.running && running) stopDetection();
+      } catch(e) {}
+    }, 500);
+  }
+
+  function stopStatsPolling() {
+    if (statsInterval) { clearInterval(statsInterval); statsInterval = null; }
+  }
+
+  function updateAlert(level) {
+    const cfg  = ALERT_CONFIG[level] || ALERT_CONFIG.inactive;
+    const card = document.getElementById('alertCard');
+    const prev = card.className.split(' ').find(c => Object.keys(ALERT_CONFIG).includes(c));
+
+    if (prev !== cfg.cls) {
+      card.className = `alert-card ${cfg.cls}`;
+      if (cfg.cls === 'red') {
+        card.style.animation = 'none';
+        requestAnimationFrame(() => { card.style.animation = ''; });
+      }
+    }
+
+    document.getElementById('alertIcon').textContent  = cfg.icon;
+    document.getElementById('alertTitle').textContent = cfg.title;
+    document.getElementById('alertDesc').textContent  = cfg.desc;
+  }
+
+  function showToast(msg) {
+    const t = document.getElementById('toast');
+    t.textContent = msg;
+    t.classList.add('show');
+    setTimeout(() => t.classList.remove('show'), 2800);
+  }
+
+  async function startStreamlitFromIndex() {
+    showToast('Starting Streamlit...');
+    try {
+      const res = await fetch('/start_streamlit', { method: 'POST' });
+      const j = await res.json();
+      if (j.url) {
+        window.open(j.url, '_blank');
+      }
+      setTimeout(() => { showToast('Streamlit started (if available)'); }, 1000);
+    } catch (e) {
+      showToast('Failed to start Streamlit');
+    }
+  }
+
+  async function stopStreamlitFromIndex() {
+    showToast('Stopping Streamlit...');
+    try {
+      await fetch('/stop_streamlit', { method: 'POST' });
+      showToast('Streamlit stopped');
+    } catch (e) {
+      showToast('Failed to stop Streamlit');
+    }
+  }
+
+  // init
+  setMode('webcam');
+</script>
+</body>
+</html>

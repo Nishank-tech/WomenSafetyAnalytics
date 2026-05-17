@@ -1,0 +1,50 @@
+# Python/cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+env/
+venv/
+pose_env/
+
+# Distribution / packaging
+build/
+dist/
+*.egg-info/
+
+# PyInstaller
+*.spec
+
+# Installer logs
+pip-log.txt
+
+# Unit test / coverage
+.tox/
+*.pytest_cache/
+.coverage
+
+# Jupyter
+.ipynb_checkpoints
+
+# pyenv
+.python-version
+
+# VS Code
+.vscode/
+
+# Databases
+*.sqlite3
+db.sqlite3
+*.db
+
+# Model files and outputs
+my_model/
+*.pt
+*.pth
+outputs/
+
+# Misc
+*.log
+.env
+.DS_Store
