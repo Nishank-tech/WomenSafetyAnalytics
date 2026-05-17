@@ -1,12 +1,9 @@
 import os
-import sys
-import glob
 import time
 import threading
 import tempfile
-from pathlib import Path
-import subprocess
-from datetime import datetime, timedelta
+from datetime import datetime
+from collections import deque
 
 import cv2
 import numpy as np
@@ -14,33 +11,44 @@ from ultralytics import YOLO
 
 from fastapi import FastAPI, UploadFile, File
 from fastapi.responses import StreamingResponse, HTMLResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 
 # ============================================================
 #   SETTINGS
 # ============================================================
-GENDER_MODEL_PATH  = "my_model/my_model.pt"
-POSE_MODEL_PATH    = "my_model/yolo26m-pose.pt"
-MIN_THRESH         = 0.6
-INPUT_SIZE         = 640
-SMOOTH_FACTOR      = 0.8
-GHOST_FRAMES       = 15
-ZONE_PADDING       = 1.6    # safety zone = bbox size * this
-MAX_WOMEN_FOR_ZONE = 2      # only activate zone if women count <= this
+GENDER_MODEL_PATH   = "my_model/my_model.pt"
+POSE_MODEL_PATH     = "my_model/yolo26m-pose.pt"
+MIN_THRESH          = 0.65          
+INPUT_SIZE          = 640
+
+# Safety zone calibrations
+ZONE_SCALE_NEAR     = 1.2           
+ZONE_SCALE_MID      = 1.5           
+ZONE_SCALE_FAR      = 2.0           
+
+# Temporal smoothing
+POSE_HISTORY_LEN    = 20            
+THREAT_VOTE_RATIO   = 0.55          
+DEFENSIVE_VOTE_RATIO= 0.50          
+
+KP_CONF_THRESH      = 0.4
+NOTIFY_COOLDOWN     = 300
+MAX_GHOST_FRAMES    = 16
+
 # ============================================================
 
 app = FastAPI()
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(
+    CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"]
+)
 
-# ── Global state ─────────────────────────────────────────────
+# Global state
 state = {
     "frame":        None,
     "male_count":   0,
     "female_count": 0,
-    "alert":        "inactive",   # inactive / monitoring / green / yellow / red
+    "alert":        "inactive",
     "fps":          0.0,
-    "source":       "none",
     "running":      False,
     "lock":         threading.Lock(),
 }
@@ -48,26 +56,26 @@ state = {
 gender_model = None
 pose_model   = None
 device       = "cpu"
-# ----------------- Notification globals -----------------
+
+# Notification globals
 twilio_client = None
-TWILIO_FROM = None
-ALERT_TO = None
+TWILIO_FROM   = None
+ALERT_TO      = None
 MEDIA_BASE_URL = None
-NOTIFY_COOLDOWN = 300
-last_notification_times = {}
+last_notification_times: dict = {}
 
 try:
     from twilio.rest import Client as TwilioClient
 except Exception:
     TwilioClient = None
 
+
 def init_notifications():
-    """Initialize Twilio client and notification settings from environment."""
     global twilio_client, TWILIO_FROM, ALERT_TO, MEDIA_BASE_URL, NOTIFY_COOLDOWN
-    acct = os.getenv("TWILIO_ACCOUNT_SID")
+    acct  = os.getenv("TWILIO_ACCOUNT_SID")
     token = os.getenv("TWILIO_AUTH_TOKEN")
-    TWILIO_FROM = os.getenv("TWILIO_FROM_NUMBER")
-    ALERT_TO = os.getenv("ALERT_TO_NUMBER")
+    TWILIO_FROM    = os.getenv("TWILIO_FROM_NUMBER")
+    ALERT_TO       = os.getenv("ALERT_TO_NUMBER")
     MEDIA_BASE_URL = os.getenv("MEDIA_BASE_URL")
     try:
         NOTIFY_COOLDOWN = int(os.getenv("NOTIFY_COOLDOWN", str(NOTIFY_COOLDOWN)))
@@ -79,37 +87,25 @@ def init_notifications():
             twilio_client = TwilioClient(acct, token)
             print("✅ Twilio initialized")
         except Exception as e:
-            twilio_client = None
             print("⚠️ Twilio initialization failed:", e)
-    else:
-        print("⚠️ Twilio not configured or library missing. Set TWILIO_ACCOUNT_SID/TWILIO_AUTH_TOKEN and install 'twilio'.")
 
 
 def send_sms_alert(threat_id, image_path=None):
-    """Send an SMS (or MMS if MEDIA_BASE_URL is set) for a detected threat.
-
-    - `threat_id`: numeric id of tracked person
-    - `image_path`: local path to saved screenshot (optional)
-    """
     global twilio_client, TWILIO_FROM, ALERT_TO, MEDIA_BASE_URL
     if twilio_client is None or not TWILIO_FROM or not ALERT_TO:
-        print("⚠️ SMS not sent — Twilio not configured")
         return
-
     body = f"ALERT: Threat detected (ID {threat_id}) at {datetime.now().isoformat()}"
-
     try:
         if image_path and MEDIA_BASE_URL:
-            media_url = MEDIA_BASE_URL.rstrip("/") + "/" + Path(image_path).name
-            msg = twilio_client.messages.create(body=body, from_=TWILIO_FROM, to=ALERT_TO, media_url=[media_url])
+            url = MEDIA_BASE_URL.rstrip("/") + "/" + os.path.basename(image_path)
+            msg = twilio_client.messages.create(body=body, from_=TWILIO_FROM, to=ALERT_TO, media_url=[url])
         else:
             msg = twilio_client.messages.create(body=body, from_=TWILIO_FROM, to=ALERT_TO)
         print(f"📩 SMS sent (sid={getattr(msg,'sid',None)})")
     except Exception as e:
-        print("⚠️ Failed to send SMS via Twilio:", e)
+        print("⚠️ SMS failed:", e)
 
 
-# ── Device detection ─────────────────────────────────────────
 def get_device():
     try:
         import torch
@@ -118,71 +114,28 @@ def get_device():
             return "cuda"
         if torch.backends.mps.is_available():
             return "mps"
-        pass
     except Exception:
         pass
     print("⚠️  CPU mode")
     return "cpu"
 
 
-# ── Simple IoU tracker ───────────────────────────────────────
-class SimpleTracker:
-    def __init__(self, max_lost=15, iou_thresh=0.3):
-        self.next_id    = 0
-        self.tracks     = {}
-        self.max_lost   = max_lost
-        self.iou_thresh = iou_thresh
-
-    def _iou(self, a, b):
-        ax1,ay1,ax2,ay2 = a
-        bx1,by1,bx2,by2 = b
-        ix1,iy1 = max(ax1,bx1), max(ay1,by1)
-        ix2,iy2 = min(ax2,bx2), min(ay2,by2)
-        inter = max(0,ix2-ix1)*max(0,iy2-iy1)
-        if inter == 0: return 0.0
-        return inter/((ax2-ax1)*(ay2-ay1)+(bx2-bx1)*(by2-by1)-inter)
-
-    def update(self, detections):
-        for t in self.tracks.values():
-            t["lost"] += 1
-        matched, results = set(), []
-
-        for (xyxy, cls, conf) in detections:
-            best_id, best_iou = None, self.iou_thresh
-            for tid, t in self.tracks.items():
-                if tid in matched: continue
-                iou = self._iou(xyxy, t["box"])
-                if iou > best_iou:
-                    best_iou, best_id = iou, tid
-
-            if best_id is not None:
-                t = self.tracks[best_id]
-                sm = SMOOTH_FACTOR*np.array(t["smoothed_box"])+(1-SMOOTH_FACTOR)*np.array(xyxy)
-                t.update({"box":xyxy,"smoothed_box":sm.tolist(),"cls":cls,"lost":0})
-                matched.add(best_id)
-                results.append((sm, cls, conf, best_id))
-            else:
-                tid = self.next_id; self.next_id += 1
-                self.tracks[tid] = {"box":xyxy,"smoothed_box":list(xyxy),"cls":cls,"lost":0}
-                matched.add(tid)
-                results.append((np.array(xyxy), cls, conf, tid))
-
-        for tid, t in self.tracks.items():
-            if tid not in matched and t["lost"] <= self.max_lost:
-                results.append((np.array(t["smoothed_box"]), t["cls"], 0.0, tid))
-
-        self.tracks = {tid:t for tid,t in self.tracks.items() if t["lost"]<=self.max_lost}
-        return results
-
-
-# ── Safety zone ──────────────────────────────────────────────
 def get_safety_zone(xmin, ymin, xmax, ymax, frame_shape):
-    """Zone size proportional to bbox size (closer = bigger zone)."""
-    w = xmax - xmin
-    h = ymax - ymin
-    pad_x = int(w * ZONE_PADDING * 0.5)
-    pad_y = int(h * ZONE_PADDING * 0.5)
+    w  = xmax - xmin
+    h  = ymax - ymin
     fh, fw = frame_shape[:2]
+
+    norm_h = h / fh
+    if norm_h > 0.35:          
+        scale = ZONE_SCALE_NEAR
+    elif norm_h > 0.18:        
+        scale = ZONE_SCALE_MID
+    else:                      
+        scale = ZONE_SCALE_FAR
+
+    pad_x = int(w * scale * 0.5)
+    pad_y = int(h * scale * 0.5)
+
     zx1 = max(0,    xmin - pad_x)
     zy1 = max(0,    ymin - pad_y)
     zx2 = min(fw-1, xmax + pad_x)
@@ -191,344 +144,412 @@ def get_safety_zone(xmin, ymin, xmax, ymax, frame_shape):
 
 
 def is_inside_zone(person_box, zone):
-    px1,py1,px2,py2 = person_box
-    zx1,zy1,zx2,zy2 = zone
-    cx = (px1+px2)//2
-    cy = (py1+py2)//2
+    px1, py1, px2, py2 = person_box
+    zx1, zy1, zx2, zy2 = zone
+    cx = (px1 + px2) // 2
+    cy = (py1 + py2) // 2
     return zx1 <= cx <= zx2 and zy1 <= cy <= zy2
 
 
-# ── Pose classification (ORIGINAL) ───────────────────────────
 def angle_between(a, b, c):
-    """Angle at point b formed by a-b-c."""
     a, b, c = np.array(a), np.array(b), np.array(c)
     ba = a - b
     bc = c - b
-    cos_a = np.dot(ba, bc) / (np.linalg.norm(ba) * np.linalg.norm(bc) + 1e-6)
-    return np.degrees(np.arccos(np.clip(cos_a, -1, 1)))
+    denom = np.linalg.norm(ba) * np.linalg.norm(bc) + 1e-6
+    return np.degrees(np.arccos(np.clip(np.dot(ba, bc) / denom, -1, 1)))
 
 
-def classify_pose(keypoints):
-    """
-    keypoints : np array shape (17, 2) — COCO format
+def classify_pose(keypoints, keypoint_confs):
+    kp   = keypoints          
+    conf = keypoint_confs     
 
-    Returns: 'Normal', 'Defensive', or 'Threat'
+    def ok(idx):
+        return (idx < len(kp) and conf[idx] >= KP_CONF_THRESH and kp[idx][0] > 0 and kp[idx][1] > 0)
 
-    COCO keypoint indices:
-    0=nose, 1=left_eye, 2=right_eye, 3=left_ear, 4=right_ear,
-    5=left_shoulder, 6=right_shoulder, 7=left_elbow, 8=right_elbow,
-    9=left_wrist, 10=right_wrist, 11=left_hip, 12=right_hip,
-    13=left_knee, 14=right_knee, 15=left_ankle, 16=right_ankle
-    """
-    kp = keypoints
-
-    def valid(idx):
-        return kp[idx][0] > 0 and kp[idx][1] > 0
-
-    l_shoulder = kp[5];  r_shoulder = kp[6]
-    l_elbow    = kp[7];  r_elbow    = kp[8]
-    l_wrist    = kp[9];  r_wrist    = kp[10]
-    l_hip      = kp[11]; r_hip      = kp[12]
-    nose       = kp[0]
-
-    threat_score    = 0
+    NOSE, L_SH, R_SH, L_EL, R_EL, L_WR, R_WR, L_HIP, R_HIP = 0, 5, 6, 7, 8, 9, 10, 11, 12
+    threat_score = 0
     defensive_score = 0
 
-    # ── THREAT signals ──────────────────────────────────────
+    shoulder_width = 1.0
+    if ok(L_SH) and ok(R_SH):
+        shoulder_width = max(1.0, np.linalg.norm(kp[L_SH] - kp[R_SH]))
 
-    # 1. Arm raised HIGH (wrist above shoulder) + extended
-    if valid(5) and valid(7) and valid(9):
-        if angle_between(l_shoulder, l_elbow, l_wrist) > 140 and l_wrist[1] < l_shoulder[1]:
-            threat_score += 2
-    if valid(6) and valid(8) and valid(10):
-        if angle_between(r_shoulder, r_elbow, r_wrist) > 140 and r_wrist[1] < r_shoulder[1]:
-            threat_score += 2
+    torso_h = 1.0
+    if ok(L_SH) and ok(L_HIP):
+        torso_h = max(1.0, abs(kp[L_HIP][1] - kp[L_SH][1]))
+    elif ok(R_SH) and ok(R_HIP):
+        torso_h = max(1.0, abs(kp[R_HIP][1] - kp[R_SH][1]))
 
-    # 2. Both wrists above nose (very aggressive)
-    if valid(0) and valid(9) and valid(10):
-        if l_wrist[1] < nose[1] and r_wrist[1] < nose[1]:
-            threat_score += 3
+    # 1. Arm raised and extended
+    left_arm_raised = False
+    right_arm_raised = False
 
-    # 3. Leaning forward aggressively (shoulders far ahead of hips)
-    if valid(5) and valid(6) and valid(11) and valid(12):
-        shoulder_mid_x = (l_shoulder[0] + r_shoulder[0]) / 2
-        hip_mid_x      = (l_hip[0]      + r_hip[0])      / 2
-        if abs(shoulder_mid_x - hip_mid_x) > 40:
+    if ok(L_SH) and ok(L_EL) and ok(L_WR):
+        if angle_between(kp[L_SH], kp[L_EL], kp[L_WR]) > 130 and kp[L_WR][1] < kp[L_SH][1]:
+            left_arm_raised = True
+
+    if ok(R_SH) and ok(R_EL) and ok(R_WR):
+        if angle_between(kp[R_SH], kp[R_EL], kp[R_WR]) > 130 and kp[R_WR][1] < kp[R_SH][1]:
+            right_arm_raised = True
+
+    if left_arm_raised and right_arm_raised:
+        threat_score += 2       
+    elif left_arm_raised or right_arm_raised:
+        threat_score += 1       
+
+    # 2. Wrists above nose
+    if ok(NOSE) and ok(L_WR) and ok(R_WR):
+        l_above = kp[L_WR][1] < kp[NOSE][1]
+        r_above = kp[R_WR][1] < kp[NOSE][1]
+        if l_above and r_above:
+            threat_score += 2   
+        elif l_above or r_above:
+            threat_score += 1   
+
+    # 3. Aggressive forward lean
+    if ok(L_SH) and ok(R_SH) and ok(L_HIP) and ok(R_HIP):
+        sh_mid_x  = (kp[L_SH][0] + kp[R_SH][0]) / 2
+        hip_mid_x = (kp[L_HIP][0] + kp[R_HIP][0]) / 2
+        if (abs(sh_mid_x - hip_mid_x) / shoulder_width) > 0.55:
             threat_score += 1
 
-    # ── DEFENSIVE signals ───────────────────────────────────
+    # 4. Wide fighting stance
+    if ok(L_WR) and ok(R_WR) and ok(L_SH) and ok(R_SH):
+        wide_stance  = np.linalg.norm(kp[L_WR] - kp[R_WR]) > shoulder_width * 1.4
+        both_high    = kp[L_WR][1] < kp[L_SH][1] and kp[R_WR][1] < kp[R_SH][1]
+        if wide_stance and both_high:
+            threat_score += 2
 
-    # 1. Arms crossed in front (wrists close together near chest)
-    if valid(9) and valid(10) and valid(5) and valid(6):
-        wrist_dist     = np.linalg.norm(np.array(l_wrist) - np.array(r_wrist))
-        shoulder_width = np.linalg.norm(np.array(l_shoulder) - np.array(r_shoulder))
-        if wrist_dist < shoulder_width * 0.5:
+    # Defensive signals
+    if ok(L_WR) and ok(R_WR) and ok(L_SH) and ok(R_SH):
+        if np.linalg.norm(kp[L_WR] - kp[R_WR]) < shoulder_width * 0.4:
             defensive_score += 2
 
-    # 2. Both elbows raised above shoulders (protecting face)
-    if valid(7) and valid(8) and valid(5) and valid(6):
-        if l_elbow[1] < l_shoulder[1] and r_elbow[1] < r_shoulder[1]:
+    if ok(L_EL) and ok(R_EL) and ok(L_SH) and ok(R_SH):
+        if kp[L_EL][1] < kp[L_SH][1] and kp[R_EL][1] < kp[R_SH][1]:
             defensive_score += 2
 
-    # 3. Crouching (hips lower than usual relative to shoulders)
-    if valid(5) and valid(6) and valid(11) and valid(12):
-        shoulder_mid_y = (l_shoulder[1] + r_shoulder[1]) / 2
-        hip_mid_y      = (l_hip[1]      + r_hip[1])      / 2
-        torso_height   = hip_mid_y - shoulder_mid_y
-        if torso_height < 60:
+    if ok(L_SH) and ok(R_SH) and ok(L_HIP) and ok(R_HIP):
+        sh_mid_y  = (kp[L_SH][1] + kp[R_SH][1]) / 2
+        hip_mid_y = (kp[L_HIP][1] + kp[R_HIP][1]) / 2
+        if (hip_mid_y - sh_mid_y) < torso_h * 0.55:
             defensive_score += 1
 
-    # ── Classification ───────────────────────────────────────
-    if threat_score >= 3:
+    if threat_score >= 5:
         return "Threat"
-    elif defensive_score >= 2:
+    elif defensive_score >= 3 and threat_score >= 1:
         return "Defensive"
-    else:
+    return "Normal"
+
+
+def draw_dashed_rect(frame, pt1, pt2, color, thickness=2, dash_len=10):
+    x1, y1 = pt1
+    x2, y2 = pt2
+    def dash_line(a, b):
+        dist = int(np.linalg.norm(np.array(b) - np.array(a)))
+        if dist == 0: return
+        steps = dist // (dash_len * 2) or 1
+        xs = np.linspace(a[0], b[0], steps * 2 + 1).astype(int)
+        ys = np.linspace(a[1], b[1], steps * 2 + 1).astype(int)
+        for i in range(0, len(xs) - 1, 2):
+            cv2.line(frame, (xs[i], ys[i]), (xs[i+1], ys[i+1]), color, thickness)
+    dash_line((x1, y1), (x2, y1))
+    dash_line((x2, y1), (x2, y2))
+    dash_line((x2, y2), (x1, y2))
+    dash_line((x1, y2), (x1, y1))
+
+
+def draw_safety_zone(frame, zone, alert_level, alpha=0.12):
+    zx1, zy1, zx2, zy2 = zone
+    zone_colors = {
+        "monitoring": (99,  179, 237),   
+        "green":      (34,  197,  94),   
+        "yellow":     (251, 191,  36),   
+        "red":        (239,  68,  68),   
+    }
+    color = zone_colors.get(alert_level, (99, 179, 237))
+
+    overlay = frame.copy()
+    cv2.rectangle(overlay, (zx1, zy1), (zx2, zy2), color, -1)
+    cv2.addWeighted(overlay, alpha, frame, 1 - alpha, 0, frame)
+    cv2.rectangle(frame, (zx1, zy1), (zx2, zy2), color, 2)
+    cv2.putText(frame, "Safety Zone", (zx1 + 4, zy1 + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
+
+
+class PoseVoter:
+    def __init__(self):
+        self._history: dict[int, deque] = {}
+
+    def vote(self, track_id: int, label: str) -> str:
+        if track_id not in self._history:
+            self._history[track_id] = deque(maxlen=POSE_HISTORY_LEN)
+        self._history[track_id].append(label)
+        
+        h = self._history[track_id]
+        n = len(h)
+        if h.count("Threat") / n >= THREAT_VOTE_RATIO:
+            return "Threat"
+        if h.count("Defensive") / n >= DEFENSIVE_VOTE_RATIO:
+            return "Defensive"
         return "Normal"
 
+    def evict(self, active_ids: set):
+        for tid in list(self._history.keys()):
+            if tid not in active_ids:
+                del self._history[tid]
 
-# ── Draw alert banner ────────────────────────────────────────
+
 def draw_alert_banner(frame, alert_level):
     h, w = frame.shape[:2]
-    if alert_level == "green":
-        color, text = (34, 197, 94),   "✓  SAFE — Group of women detected"
-    elif alert_level == "yellow":
-        color, text = (251, 191, 36),  "⚠  ALERT — Defensive pose detected"
-    elif alert_level == "red":
-        color, text = (239, 68, 68),   "✦  DANGER — Threat pose detected"
-    elif alert_level == "monitoring":
-        color, text = (99, 179, 237),  "◉  MONITORING — Watching for threats"
-    else:
+    palette = {
+        "green":      ((34,  197,  94), "✓  SAFE — Group of women detected"),
+        "yellow":     ((251, 191,  36), "⚠  ALERT — Defensive pose detected"),
+        "red":        ((239,  68,  68), "✦  DANGER — Threat pose detected"),
+        "monitoring": ((99,  179, 237), "◉  MONITORING — Watching for threats"),
+    }
+    if alert_level not in palette:
         return frame
-
+    color, text = palette[alert_level]
     overlay = frame.copy()
     cv2.rectangle(overlay, (0, h-50), (w, h), color, -1)
     cv2.addWeighted(overlay, 0.75, frame, 0.25, 0, frame)
-    cv2.putText(frame, text, (20, h-15),
-        cv2.FONT_HERSHEY_DUPLEX, 0.75, (255,255,255), 2)
+    cv2.putText(frame, text, (20, h-15), cv2.FONT_HERSHEY_DUPLEX, 0.75, (255, 255, 255), 2)
     return frame
 
 
-# ── Core detection loop (runs in thread) ────────────────────
+# ── Core loop with optimized foreground Ghosting ────────────────
 def detection_loop(source, source_type, usb_idx=0):
     global state
 
-    tracker = SimpleTracker(max_lost=GHOST_FRAMES)
+    CLASS_COLORS = {"male": (228, 148,  68), "man": (228, 148,  68), "female": (203, 108, 230), "woman": (203, 108, 230)}
+    voter = PoseVoter()
+    
+    # Simple Ghost dictionary mapping: track_id -> (last_known_bbox, consecutive_missing_frames, ema_bbox)
+    ghost_frames_tracker: dict[int, tuple[list, int, list]] = {}
+    persistent_threats: set = set()
 
-    CLASS_COLORS = {
-        "male":   (228,148,68),
-        "man":    (228,148,68),
-        "female": (203,108,230),
-        "woman":  (203,108,230),
-    }
-
-    frame_rate_buffer = []
-    frame_count       = 0
-
-    # ✅ NEW: persistent threat storage
-    persistent_threats = set()
-
-    if source_type in ["video","usb"]:
-        cap = cv2.VideoCapture(source if source_type=="video" else usb_idx)
-        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-    elif source_type == "image":
-        imgs_list = [source]
-    elif source_type == "folder":
-        exts = ['.jpg','.jpeg','.png','.bmp','.JPG','.JPEG','.PNG','.BMP']
-        imgs_list = [f for f in glob.glob(source+"/*") if Path(f).suffix in exts]
-
-    img_count = 0
+    if source_type == "usb":
+        cap = cv2.VideoCapture(usb_idx)
+    else:
+        cap = cv2.VideoCapture(source)
+    
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    fps_timer = time.time()
+    fps_frames = 0
 
     with state["lock"]:
         state["running"] = True
         state["alert"]   = "monitoring"
 
     while state["running"]:
-        t_start = time.perf_counter()
+        ret, frame = cap.read()
+        if not ret or frame is None:
+            break
 
-        # --- Read frame ---
-        if source_type in ["image","folder"]:
-            if img_count >= len(imgs_list):
-                break
-            frame = cv2.imread(imgs_list[img_count])
-            img_count += 1
-        elif source_type == "video":
-            ret, frame = cap.read()
-            if not ret: break
-        elif source_type == "usb":
-            ret, frame = cap.read()
-            if not ret or frame is None: break
+        gender_res = gender_model.track(
+            frame, imgsz=INPUT_SIZE, verbose=False, device=device,
+            persist=True, tracker="bytetrack.yaml", conf=MIN_THRESH,
+        )
 
-        frame_count += 1
+        raw_boxes = gender_res[0].boxes
+        labels    = gender_model.names
 
-        # --- Gender detection ---
-        gender_res = gender_model(frame, imgsz=INPUT_SIZE, verbose=False, device=device)
-        raw_boxes  = gender_res[0].boxes
-        det_list   = []
+        women_boxes, men_boxes, all_tracked = [], [], []
+        current_frame_ids = set()
 
-        for i in range(len(raw_boxes)):
-            conf = raw_boxes[i].conf.item()
-            if conf < MIN_THRESH: continue
-            xyxy     = raw_boxes[i].xyxy.cpu().numpy().squeeze().tolist()
-            classidx = int(raw_boxes[i].cls.item())
-            det_list.append((xyxy, classidx, conf))
+        if raw_boxes is not None and raw_boxes.id is not None:
+            track_ids = raw_boxes.id.int().cpu().tolist()
+            for i, tid in enumerate(track_ids):
+                conf_val = raw_boxes[i].conf.item()
+                if conf_val < MIN_THRESH:
+                    continue
+                xyxy = raw_boxes[i].xyxy.cpu().numpy().squeeze().astype(int).tolist()
+                classidx = int(raw_boxes[i].cls.item())
+                name = labels[classidx].lower()
 
-        tracked = tracker.update(det_list)
-        labels = gender_model.names
+                current_frame_ids.add(tid)
+                # Initialize tracking record with EMA tracking state
+                ghost_frames_tracker[tid] = (xyxy, 0, xyxy.copy())
+                all_tracked.append((xyxy, classidx, conf_val, tid))
 
-        women_boxes = []
-        men_boxes   = []
-        all_tracked = []
+                if name in ["female", "woman"]:
+                    women_boxes.append((xyxy, tid))
+                elif name in ["male", "man"]:
+                    men_boxes.append((xyxy, tid))
 
-        for (sbox, cls, conf, tid) in tracked:
-            if conf == 0.0: continue
-            name = labels[cls].lower()
-            box  = list(np.array(sbox).astype(int))
-            if name in ["female","woman"]:
-                women_boxes.append((box, tid))
-            elif name in ["male","man"]:
-                men_boxes.append((box, tid))
-            all_tracked.append((sbox, cls, conf, tid))
+        voter.evict(current_frame_ids)
 
         female_count = len(women_boxes)
         male_count   = len(men_boxes)
+        alert_level  = "monitoring"
+        threat_decision: dict[int, str] = {}
 
-        alert_level = "monitoring"
-        zones       = []
-        threat_men  = {}
-
-        if female_count == 0:
-            alert_level = "monitoring"
-
-        elif female_count >= 3:
+        if female_count >= 3:
             alert_level = "green"
+            persistent_threats.clear()
 
-        else:
+        elif female_count in [1, 2]:
             for (wbox, _) in women_boxes:
                 zone = get_safety_zone(*wbox, frame.shape)
-                zones.append(zone)
 
-                men_in_zone = []
                 for (mbox, mtid) in men_boxes:
-                    if is_inside_zone(mbox, zone):
-                        men_in_zone.append((mbox, mtid))
+                    if not is_inside_zone(mbox, zone):
+                        continue
 
-                for (mbox, mtid) in men_in_zone:
                     mx1, my1, mx2, my2 = mbox
-                    crop = frame[max(0,my1-20):min(frame.shape[0],my2+20),
-                                 max(0,mx1-20):min(frame.shape[1],mx2+20)]
-
+                    pad = 20
+                    crop = frame[max(0, my1 - pad): min(frame.shape[0], my2 + pad), max(0, mx1 - pad): min(frame.shape[1], mx2 + pad)]
                     if crop.size == 0:
                         continue
 
-                    pose_res = pose_model(crop, imgsz=INPUT_SIZE,
-                                          verbose=False, device=device)
-
                     pose_label = "Normal"
-                    if (pose_res[0].keypoints is not None and
-                            len(pose_res[0].keypoints.xy) > 0):
-                        kp = pose_res[0].keypoints.xy.cpu().numpy()[0]
-                        if kp.shape[0] == 17:
-                            pose_label = classify_pose(kp)
+                    pose_res   = pose_model(crop, imgsz=INPUT_SIZE, verbose=False, device=device)
 
-                    threat_men[mtid] = pose_label
+                    if pose_res[0].keypoints is not None and len(pose_res[0].keypoints.xy) > 0:
+                        kp_xy   = pose_res[0].keypoints.xy.cpu().numpy()[0]
+                        kp_conf = pose_res[0].keypoints.conf.cpu().numpy()[0] if pose_res[0].keypoints.conf is not None else np.ones(len(kp_xy))
 
-                    # ✅ STORE THREAT and notify via SMS (with cooldown)
-                    if pose_label == "Threat":
+                        if kp_xy.shape[0] == 17:
+                            pose_label = classify_pose(kp_xy, kp_conf)
+
+                    voted = voter.vote(mtid, pose_label)
+                    threat_decision[mtid] = voted
+
+                    if voted == "Threat":
                         alert_level = "red"
-                        now_ts = time.time()
-                        try:
-                            with state["lock"]:
-                                last = last_notification_times.get(mtid, 0)
-                                if now_ts - last >= NOTIFY_COOLDOWN:
-                                    os.makedirs("outputs", exist_ok=True)
-                                    fname = f"outputs/alert_{mtid}_{int(now_ts)}.jpg"
-                                    try:
-                                        cv2.imwrite(fname, crop)
-                                    except Exception:
-                                        fname = None
-                                    try:
-                                        send_sms_alert(mtid, fname)
-                                    except Exception as e:
-                                        print("⚠️ SMS send error:", e)
-                                    last_notification_times[mtid] = now_ts
-                        except Exception:
-                            pass
                         persistent_threats.add(mtid)
-                    elif pose_label == "Defensive" and alert_level != "red":
+
+                        now_ts = time.time()
+                        if now_ts - last_notification_times.get(mtid, 0) >= NOTIFY_COOLDOWN:
+                            os.makedirs("outputs", exist_ok=True)
+                            fname = f"outputs/alert_{mtid}_{int(now_ts)}.jpg"
+                            cv2.imwrite(fname, crop)
+                            threading.Thread(target=send_sms_alert, args=(mtid, fname), daemon=True).start()
+                            last_notification_times[mtid] = now_ts
+
+                    elif voted == "Defensive" and alert_level != "red":
                         alert_level = "yellow"
+        else:
+            alert_level = "monitoring"
+            if not any(tid in ghost_frames_tracker for tid in persistent_threats):
+                persistent_threats.clear()
 
-        # ---------------- DRAW ----------------
+        if any(tid in persistent_threats and tid not in current_frame_ids for tid in ghost_frames_tracker):
+            alert_level = "red"
 
-        for (sbox, cls, conf, tid) in all_tracked:
-            xmin,ymin,xmax,ymax = np.array(sbox).astype(int)
+        # ─── RENDER STEP 1: Safety Zones (Background layer) ───
+        if female_count in [1, 2]:
+            for (wbox, _) in women_boxes:
+                zone = get_safety_zone(*wbox, frame.shape)
+                draw_safety_zone(frame, zone, alert_level)
+
+        # ─── RENDER STEP 2: Active Tracked Elements ───
+        for (box, cls, conf_val, tid) in all_tracked:
+            xmin, ymin, xmax, ymax = box
             name  = labels[cls].lower()
-            color = CLASS_COLORS.get(name, (169,162,241))
+            color = CLASS_COLORS.get(name, (169, 162, 241))
 
-            cv2.rectangle(frame, (xmin,ymin), (xmax,ymax), color, 2)
-
+            cv2.rectangle(frame, (xmin, ymin), (xmax, ymax), color, 2)
             pose_tag = ""
 
-            # ✅ PRIORITY: persistent threat
             if tid in persistent_threats:
-                pose_tag = " [Threat]"
-                cv2.rectangle(frame, (xmin,ymin), (xmax,ymax), (0,0,255), 3)
+                pose_tag = " [THREAT]"
+                cv2.rectangle(frame, (xmin, ymin), (xmax, ymax), (0, 0, 255), 3)
+            elif tid in threat_decision:
+                if threat_decision[tid] == "Defensive":
+                    pose_tag = " [Defensive]"
+                    cv2.rectangle(frame, (xmin, ymin), (xmax, ymax), (0, 165, 255), 3)
 
-            elif tid in threat_men:
-                pl = threat_men[tid]
-                pose_tag = f" [{pl}]"
+            label = f"ID:{tid} {name}: {int(conf_val*100)}%{pose_tag}"
+            cv2.putText(frame, label, (xmin, max(ymin - 5, 10)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 2)
 
-                if pl == "Threat":
-                    cv2.rectangle(frame, (xmin,ymin), (xmax,ymax), (0,0,255), 3)
-                    persistent_threats.add(tid)
-                elif pl == "Defensive":
-                    cv2.rectangle(frame, (xmin,ymin), (xmax,ymax), (0,165,255), 3)
+        # ─── RENDER STEP 3: Foreground Ghost Elements (Smooth Layer) ───
+        for tid in list(ghost_frames_tracker.keys()):
+            if tid in current_frame_ids:
+                continue
 
-            label = f"ID:{tid} {name}: {int(conf*100)}%{pose_tag}"
-            cv2.putText(frame, label, (xmin, max(ymin-5,10)),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0,0,0), 2)
+            box, missing_count, ema_box = ghost_frames_tracker[tid]
+            missing_count += 1
 
-        # ✅ CLEANUP old IDs
-        current_ids = set(tracker.tracks.keys())
-        persistent_threats.intersection_update(current_ids)
+            if missing_count <= MAX_GHOST_FRAMES:
+                try:
+                    alpha = 0.72
+                    ema_box = [int(alpha * e + (1 - alpha) * b) for e, b in zip(ema_box, box)]
+                except Exception:
+                    ema_box = box.copy()
 
-        # --- Encode ---
+                ghost_frames_tracker[tid] = (box, missing_count, ema_box)
+                gx1, gy1, gx2, gy2 = ema_box
+
+                if tid in persistent_threats:
+                    ghost_color = (0, 0, 255)
+                    label_tag = " [THREAT GHOST]"
+                else:
+                    ghost_color = (0, 200, 255)  # Bright high-contrast warning cyan
+                    label_tag = " [lost]"
+
+                # Translucent bounding box fill to highlight positioning 
+                overlay = frame.copy()
+                cv2.rectangle(overlay, (gx1, gy1), (gx2, gy2), ghost_color, -1)
+                cv2.addWeighted(overlay, 0.06, frame, 0.94, 0, frame)
+
+                # Thin dashed rectangle layout directly on the top layer
+                draw_dashed_rect(frame, (gx1, gy1), (gx2, gy2), ghost_color, thickness=1, dash_len=8)
+
+                # Render readable labels with solid background to stop flicker
+                label = f"ID:{tid}{label_tag}"
+                (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
+                lx, ly = gx1, max(gy1 - 8, 8)
+                cv2.rectangle(frame, (lx - 2, ly - th - 2), (lx + tw + 2, ly + 4), (0, 0, 0), -1)
+                cv2.putText(frame, label, (lx, ly), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+            else:
+                del ghost_frames_tracker[tid]
+                if tid in persistent_threats:
+                    persistent_threats.remove(tid)
+
+        valid_threat_ids = current_frame_ids.union(set(ghost_frames_tracker.keys()))
+        persistent_threats.intersection_update(valid_threat_ids)
+
+        # ─── RENDER STEP 4: Banner Overlays ───
+        frame = draw_alert_banner(frame, alert_level)
+
+        fps_frames += 1
+        if fps_frames >= 30:
+            elapsed = time.time() - fps_timer
+            fps_val  = fps_frames / elapsed if elapsed > 0 else 0
+            fps_timer  = time.time()
+            fps_frames = 0
+            with state["lock"]:
+                state["fps"] = round(fps_val, 1)
+
         _, buf = cv2.imencode(".jpg", frame)
-
         with state["lock"]:
-            state["frame"] = buf.tobytes()
-            state["male_count"] = male_count
+            state["frame"]        = buf.tobytes()
+            state["male_count"]   = male_count
             state["female_count"] = female_count
-            state["alert"] = alert_level
+            state["alert"]        = alert_level
 
-    if source_type in ["video","usb"]:
-        cap.release()
-
+    cap.release()
     with state["lock"]:
         state["running"] = False
         state["alert"]   = "inactive"
 
 
-# ── Load models on startup ───────────────────────────────────
 @app.on_event("startup")
 def load_models():
     global gender_model, pose_model, device
     device       = get_device()
-    print("⏳ Loading gender model...")
     gender_model = YOLO(GENDER_MODEL_PATH, task="detect")
     gender_model.to(device)
-    print("⏳ Loading pose model...")
     pose_model   = YOLO(POSE_MODEL_PATH)
     pose_model.to(device)
-    # initialize notification service (Twilio) after models
     try:
         init_notifications()
     except Exception:
         pass
-    print("✅ Models ready!")
+    print("✅ System Ready!")
 
 
-# ── API routes ───────────────────────────────────────────────
 @app.get("/video_feed")
 def video_feed():
     def generate():
@@ -538,8 +559,7 @@ def video_feed():
             if frame:
                 yield (b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + frame + b"\r\n")
             time.sleep(0.03)
-    return StreamingResponse(generate(),
-        media_type="multipart/x-mixed-replace; boundary=frame")
+    return StreamingResponse(generate(), media_type="multipart/x-mixed-replace; boundary=frame")
 
 
 @app.post("/start_webcam")
@@ -547,13 +567,8 @@ def start_webcam(cam_index: int = 0):
     with state["lock"]:
         if state["running"]:
             state["running"] = False
-    time.sleep(0.6)
-
-    t = threading.Thread(target=detection_loop,
-                         args=(cam_index, "usb", cam_index),
-                         daemon=True)
-    t.start()
-    time.sleep(0.3)
+    time.sleep(0.4)
+    threading.Thread(target=detection_loop, args=(cam_index, "usb", cam_index), daemon=True).start()
     return {"status": "started", "source": "webcam"}
 
 
@@ -562,18 +577,14 @@ async def upload_video(file: UploadFile = File(...)):
     with state["lock"]:
         if state["running"]:
             state["running"] = False
-    time.sleep(0.6)
+    time.sleep(0.4)
 
-    suffix = Path(file.filename).suffix
+    suffix = os.path.splitext(file.filename)[1]
     tmp    = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
     tmp.write(await file.read())
     tmp.close()
 
-    t = threading.Thread(target=detection_loop,
-                         args=(tmp.name, "video"),
-                         daemon=True)
-    t.start()
-    time.sleep(0.3)
+    threading.Thread(target=detection_loop, args=(tmp.name, "video"), daemon=True).start()
     return {"status": "started", "source": file.filename}
 
 
@@ -611,105 +622,20 @@ def take_screenshot():
 
 @app.get("/", response_class=HTMLResponse)
 def index():
-    with open("templates/index.html", "r", encoding="utf-8") as f:
-        return f.read()
+    try:
+        with open("templates/index.html", "r", encoding="utf-8") as f:
+            return f.read()
+    except Exception:
+        return HTMLResponse(content="<h1>Index template missing</h1>", status_code=404)
 
 
 @app.get("/about", response_class=HTMLResponse)
 def about():
-    """Serve the About page template."""
     try:
         with open("templates/about.html", "r", encoding="utf-8") as f:
             return f.read()
-    except Exception as e:
-        return HTMLResponse(content=f"<h1>About page not found</h1><pre>{e}</pre>", status_code=500)
-
-
-# ── Streamlit control endpoints ─────────────────────────────
-streamlit_process = None
-
-
-def _streamlit_is_running():
-        global streamlit_process
-        return streamlit_process is not None and streamlit_process.poll() is None
-
-
-@app.post('/start_streamlit')
-def start_streamlit():
-        """Start the Streamlit app (app.py) on port 8501 in background."""
-        global streamlit_process
-        if _streamlit_is_running():
-                return JSONResponse({"status": "already_running", "url": "http://localhost:8501"})
-
-        cwd = os.path.dirname(__file__) or '.'
-        cmd = [sys.executable, "-m", "streamlit", "run", "app.py", "--server.port", "8501", "--server.headless", "true"]
-        try:
-                streamlit_process = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                return JSONResponse({"status": "started", "url": "http://localhost:8501"})
-        except Exception as e:
-                return JSONResponse({"status": "error", "message": str(e)})
-
-
-@app.post('/stop_streamlit')
-def stop_streamlit():
-        """Stop the background Streamlit process if running."""
-        global streamlit_process
-        if not _streamlit_is_running():
-                return JSONResponse({"status": "not_running"})
-        try:
-                streamlit_process.terminate()
-                streamlit_process.wait(timeout=4)
-        except Exception:
-                try:
-                        streamlit_process.kill()
-                except Exception:
-                        pass
-        streamlit_process = None
-        return JSONResponse({"status": "stopped"})
-
-
-@app.get('/streamlit', response_class=HTMLResponse)
-def streamlit_embed():
-        """Return a small page that links to or embeds the Streamlit dashboard."""
-        url = "http://localhost:8501"
-        html = f"""
-        <!doctype html>
-        <html>
-            <head>
-                <meta charset=\"utf-8\"> <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"> 
-                <title>Woman Safety Dashboard</title>
-                <style>body{{margin:0;font-family:sans-serif;background:#0f172a;color:#fff;display:flex;flex-direction:column;height:100vh}}.top{{padding:12px;background:#071033}}.tools{{padding:12px;display:flex;gap:8px}}a.btn{{background:#2563eb;color:white;padding:8px 12px;border-radius:8px;text-decoration:none}}iframe{{flex:1;border:0;height:100%}}@media(max-width:720px){{iframe{{height:60vh}}}}</style>
-            </head>
-            <body>
-                <div class=\"top\">
-                    <div style=\"display:flex;justify-content:space-between;align-items:center;gap:12px\">
-                        <div><strong>Woman Safety — Dashboard</strong></div>
-                        <div class=\"tools\">
-                            <a class=\"btn\" href=\"{url}\" target=\"_blank\">Open in new tab</a>
-                            <a class=\"btn\" href=\"/start_streamlit\" onclick=\"event.preventDefault(); startStreamlit();\">Start Streamlit</a>
-                            <a class=\"btn\" href=\"/stop_streamlit\" onclick=\"event.preventDefault(); stopStreamlit();\">Stop Streamlit</a>
-                        </div>
-                    </div>
-                </div>
-                <iframe id=\"stFrame\" src=\"{url}\" title=\"Streamlit app\"></iframe>
-
-                <script>
-                async function startStreamlit(){{
-                    try{{
-                        const res = await fetch('/start_streamlit', {{ method:'POST' }});
-                        const j = await res.json();
-                        if (j.url) window.open(j.url,'_blank');
-                        setTimeout(()=>{{ document.getElementById('stFrame').src = '{url}'; }},1200);
-                    }}catch(e){{alert(e.message)}}
-                }}
-                async function stopStreamlit(){{
-                    try{{ await fetch('/stop_streamlit', {{ method:'POST' }}); document.getElementById('stFrame').src = 'about:blank'; }}catch(e){{}}
-                }}
-                </script>
-        </body>
-        </html>
-        """
-        return HTMLResponse(content=html)
+    except Exception:
+        return HTMLResponse(content="<h1>About page not found</h1>", status_code=500)
 
 
 if __name__ == "__main__":
