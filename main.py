@@ -4,13 +4,17 @@ import threading
 import tempfile
 from datetime import datetime
 from collections import deque
+from contextlib import asynccontextmanager
 
 import cv2
 import numpy as np
 from ultralytics import YOLO
 
 from fastapi import FastAPI, UploadFile, File
-from fastapi.responses import StreamingResponse, HTMLResponse, JSONResponse
+from fastapi.responses import StreamingResponse, HTMLResponse, JSONResponse, RedirectResponse
+import subprocess
+import sys
+import socket
 from fastapi.middleware.cors import CORSMiddleware
 
 # ============================================================
@@ -18,7 +22,7 @@ from fastapi.middleware.cors import CORSMiddleware
 # ============================================================
 GENDER_MODEL_PATH   = "my_model/my_model.pt"
 POSE_MODEL_PATH     = "my_model/yolo26m-pose.pt"
-MIN_THRESH          = 0.65          
+MIN_THRESH          = 0.7          
 INPUT_SIZE          = 640
 
 # Safety zone calibrations
@@ -34,15 +38,16 @@ DEFENSIVE_VOTE_RATIO= 0.50
 KP_CONF_THRESH      = 0.4
 NOTIFY_COOLDOWN     = 300
 MAX_GHOST_FRAMES    = 16
+STREAMLIT_PORT      = 8501
+FASTAPI_PORT        = 8000
+
+# Subprocess handle for streamlit process
+streamlit_process: subprocess.Popen | None = None
 
 # ============================================================
+#   GLOBAL STATE & LIFESPAN
+# ============================================================
 
-app = FastAPI()
-app.add_middleware(
-    CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"]
-)
-
-# Global state
 state = {
     "frame":        None,
     "male_count":   0,
@@ -69,6 +74,40 @@ try:
 except Exception:
     TwilioClient = None
 
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Handles startup and shutdown lifecycle events using FastAPI Lifespan."""
+    global gender_model, pose_model, device
+    
+    # --- STARTUP LOGIC ---
+    device = get_device()
+    gender_model = YOLO(GENDER_MODEL_PATH, task="detect")
+    gender_model.to(device)
+    pose_model = YOLO(POSE_MODEL_PATH)
+    pose_model.to(device)
+    try:
+        init_notifications()
+    except Exception:
+        pass
+    print("✅ System Ready & Models Loaded via Lifespan!")
+    
+    yield  # FastAPI runs and processes requests here
+    
+    # --- SHUTDOWN LOGIC ---
+    print("Shutting down applications cleanly...")
+    stop_detection()
+    stop_streamlit()
+
+
+app = FastAPI(lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"]
+)
+
+# ============================================================
+#   HELPER FUNCTIONS
+# ============================================================
 
 def init_notifications():
     global twilio_client, TWILIO_FROM, ALERT_TO, MEDIA_BASE_URL, NOTIFY_COOLDOWN
@@ -316,15 +355,16 @@ def draw_alert_banner(frame, alert_level):
     cv2.putText(frame, text, (20, h-15), cv2.FONT_HERSHEY_DUPLEX, 0.75, (255, 255, 255), 2)
     return frame
 
+# ============================================================
+#   CORE COMPUTER VISION LOOP
+# ============================================================
 
-# ── Core loop with optimized foreground Ghosting ────────────────
 def detection_loop(source, source_type, usb_idx=0):
     global state
 
     CLASS_COLORS = {"male": (228, 148,  68), "man": (228, 148,  68), "female": (203, 108, 230), "woman": (203, 108, 230)}
     voter = PoseVoter()
     
-    # Simple Ghost dictionary mapping: track_id -> (last_known_bbox, consecutive_missing_frames, ema_bbox)
     ghost_frames_tracker: dict[int, tuple[list, int, list]] = {}
     persistent_threats: set = set()
 
@@ -368,7 +408,6 @@ def detection_loop(source, source_type, usb_idx=0):
                 name = labels[classidx].lower()
 
                 current_frame_ids.add(tid)
-                # Initialize tracking record with EMA tracking state
                 ghost_frames_tracker[tid] = (xyxy, 0, xyxy.copy())
                 all_tracked.append((xyxy, classidx, conf_val, tid))
 
@@ -437,13 +476,11 @@ def detection_loop(source, source_type, usb_idx=0):
         if any(tid in persistent_threats and tid not in current_frame_ids for tid in ghost_frames_tracker):
             alert_level = "red"
 
-        # ─── RENDER STEP 1: Safety Zones (Background layer) ───
         if female_count in [1, 2]:
             for (wbox, _) in women_boxes:
                 zone = get_safety_zone(*wbox, frame.shape)
                 draw_safety_zone(frame, zone, alert_level)
 
-        # ─── RENDER STEP 2: Active Tracked Elements ───
         for (box, cls, conf_val, tid) in all_tracked:
             xmin, ymin, xmax, ymax = box
             name  = labels[cls].lower()
@@ -463,7 +500,6 @@ def detection_loop(source, source_type, usb_idx=0):
             label = f"ID:{tid} {name}: {int(conf_val*100)}%{pose_tag}"
             cv2.putText(frame, label, (xmin, max(ymin - 5, 10)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 2)
 
-        # ─── RENDER STEP 3: Foreground Ghost Elements (Smooth Layer) ───
         for tid in list(ghost_frames_tracker.keys()):
             if tid in current_frame_ids:
                 continue
@@ -485,18 +521,15 @@ def detection_loop(source, source_type, usb_idx=0):
                     ghost_color = (0, 0, 255)
                     label_tag = " [THREAT GHOST]"
                 else:
-                    ghost_color = (0, 200, 255)  # Bright high-contrast warning cyan
+                    ghost_color = (0, 200, 255)
                     label_tag = " [lost]"
 
-                # Translucent bounding box fill to highlight positioning 
                 overlay = frame.copy()
                 cv2.rectangle(overlay, (gx1, gy1), (gx2, gy2), ghost_color, -1)
                 cv2.addWeighted(overlay, 0.06, frame, 0.94, 0, frame)
 
-                # Thin dashed rectangle layout directly on the top layer
                 draw_dashed_rect(frame, (gx1, gy1), (gx2, gy2), ghost_color, thickness=1, dash_len=8)
 
-                # Render readable labels with solid background to stop flicker
                 label = f"ID:{tid}{label_tag}"
                 (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
                 lx, ly = gx1, max(gy1 - 8, 8)
@@ -510,7 +543,6 @@ def detection_loop(source, source_type, usb_idx=0):
         valid_threat_ids = current_frame_ids.union(set(ghost_frames_tracker.keys()))
         persistent_threats.intersection_update(valid_threat_ids)
 
-        # ─── RENDER STEP 4: Banner Overlays ───
         frame = draw_alert_banner(frame, alert_level)
 
         fps_frames += 1
@@ -534,21 +566,9 @@ def detection_loop(source, source_type, usb_idx=0):
         state["running"] = False
         state["alert"]   = "inactive"
 
-
-@app.on_event("startup")
-def load_models():
-    global gender_model, pose_model, device
-    device       = get_device()
-    gender_model = YOLO(GENDER_MODEL_PATH, task="detect")
-    gender_model.to(device)
-    pose_model   = YOLO(POSE_MODEL_PATH)
-    pose_model.to(device)
-    try:
-        init_notifications()
-    except Exception:
-        pass
-    print("✅ System Ready!")
-
+# ============================================================
+#   FASTAPI ENDPOINTS
+# ============================================================
 
 @app.get("/video_feed")
 def video_feed():
@@ -638,6 +658,105 @@ def about():
         return HTMLResponse(content="<h1>About page not found</h1>", status_code=500)
 
 
+def _is_port_open(port: int, host: str = "127.0.0.1") -> bool:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(0.5)
+    try:
+        s.connect((host, port))
+        s.close()
+        return True
+    except Exception:
+        return False
+
+
+@app.post("/start_streamlit")
+def start_streamlit():
+    """Start Streamlit dashboard as a clean background subprocess."""
+    global streamlit_process
+    url = f"http://127.0.0.1:{STREAMLIT_PORT}"
+    
+    if _is_port_open(STREAMLIT_PORT):
+        return {"status": "already_running", "url": url}
+
+    cmd = [sys.executable, "-m", "streamlit", "run", "app.py", "--server.port", str(STREAMLIT_PORT), "--server.headless", "true"]
+    try:
+        streamlit_process = subprocess.Popen(
+            cmd, 
+            stdout=subprocess.DEVNULL, 
+            stderr=subprocess.DEVNULL, 
+            cwd=os.getcwd(),
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
+        )
+        
+        # Actively poll the port for 4 seconds until Streamlit finishes waking up
+        for _ in range(20):
+            if _is_port_open(STREAMLIT_PORT):
+                break
+            time.sleep(0.2)
+            
+    except Exception as e:
+        return JSONResponse({"status": "error", "message": str(e)}, status_code=500)
+
+    return {"status": "started", "pid": getattr(streamlit_process, "pid", None), "url": url}
+
+
+@app.post("/stop_streamlit")
+def stop_streamlit():
+    """Stop the running Streamlit subprocess cleanly."""
+    global streamlit_process
+    stopped = False
+    if streamlit_process:
+        try:
+            streamlit_process.terminate()
+            streamlit_process.wait(timeout=3)
+            stopped = True
+        except Exception:
+            try:
+                streamlit_process.kill()
+                stopped = True
+            except Exception:
+                stopped = False
+        streamlit_process = None
+
+    return {"status": "stopped" if stopped else "no_process"}
+
+
+@app.get("/streamlit")
+def streamlit_redirect():
+    """Safe gateway redirect route called by home and about page nav links."""
+    url = f"http://127.0.0.1:{STREAMLIT_PORT}"
+    
+    # If it's already active, send the user over immediately
+    if _is_port_open(STREAMLIT_PORT):
+        return RedirectResponse(url)
+
+    # Otherwise, boot it up in the background
+    start_streamlit()
+    
+    # Check if it loaded in time. If yes, redirect.
+    if _is_port_open(STREAMLIT_PORT):
+        return RedirectResponse(url)
+    else:
+        # Fallback graceful UI rendering if the system takes a few extra moments to bind
+        return HTMLResponse(
+            content=f"<div style='font-family:sans-serif; text-align:center; margin-top:100px;'>"
+                    f"<h2>Initializing Woman Safety Analysis Dashboard...</h2>"
+                    f"<p>The dashboard environment is loading. If it doesn't open automatically, "
+                    f"<strong><a href='{url}' target='_blank'>click here to open dashboard</a></strong>.</p></div>",
+            status_code=202
+        )
+
+
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=False)
+    
+    # Pre-execution runtime protection check
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("0.0.0.0", FASTAPI_PORT))
+        s.close()
+        # Port is unblocked, initialization context handed over to Uvicorn server safely
+        uvicorn.run("main:app", host="0.0.0.0", port=FASTAPI_PORT, reload=False)
+    except socket.error:
+        print(f"\n❌ ERROR: Port {FASTAPI_PORT} is completely locked by an existing process context.")
+        print("💡 QUICK FIX: Run 'taskkill /f /im python.exe' in your terminal to kill lingering scripts.")
